@@ -190,8 +190,8 @@ function InboxApp() {
 
   // Check onboarding status — redirect new users
   useEffect(() => {
-    fetch('/api/onboard').then(r => r.json()).then(data => {
-      if (data.onboarded === false) router.push('/onboarding');
+    fetch('/api/onboard?check=1').then(r => r.json()).then(data => {
+      if (data.onboarded === false) router.push('/onboard');
     }).catch(() => {}); // non-fatal — worst case they skip onboarding
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

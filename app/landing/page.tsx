@@ -612,7 +612,7 @@ export default function LandingPage() {
               { icon: '↩', title: 'Quick Replies', desc: 'One-click AI-suggested replies appear below every email. Open, click, edit if needed, send. The whole loop in under 30 seconds.' },
               { icon: '🔕', title: 'Snooze Anything', desc: 'Hide emails until you\'re ready for them. Later today, tomorrow morning, next week — or pick a custom time. They come back when you want them.' },
               { icon: '⌨', title: 'Keyboard First', desc: 'J/K to navigate, R to reply, E to archive, # to delete. Full Superhuman-style shortcuts for people who never want to touch the mouse.' },
-              { icon: '⚡', title: 'Instant Load', desc: 'Your inbox appears in ~200ms from Supabase cache while Gmail syncs in the background. No spinners. No waiting. Just email.' },
+              { icon: '⚡', title: 'Instant Load', desc: 'Your inbox appears in ~200ms from cache while Gmail syncs in the background. No spinners. No waiting. Just email.' },
             ].map((f) => (
               <div key={f.title} className="feature-card">
                 <div className="feature-icon">{f.icon}</div>

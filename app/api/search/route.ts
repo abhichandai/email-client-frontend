@@ -1,27 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, desc, eq, ilike, or } from 'drizzle-orm';
+import { getDb } from '../../../lib/db';
+import { emails } from '../../../lib/schema';
 import { getValidGmailToken } from '../../../lib/gmail-token';
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+// Live Gmail search fallback adds latency on top of the DB query
+export const maxDuration = 60;
 
-function mapDbEmail(row: Record<string, unknown>) {
+type EmailRow = typeof emails.$inferSelect;
+
+function mapDbEmail(row: EmailRow) {
   return {
     id: row.id, provider: row.provider || 'gmail',
-    from: row.from_address, subject: row.subject, date: row.date,
-    snippet: row.snippet, isRead: row.is_read, threadId: row.thread_id,
-    accountEmail: row.account_email, priority: row.priority || 'MEDIUM',
-    priorityReason: row.priority_reason, priority_override: row.priority_override,
-    body: row.body, bodyHtml: row.body_html,
-    isComplete: row.is_complete || false,
-    isMarketing: row.is_marketing || false,
+    from: row.fromAddress, subject: row.subject, date: row.date,
+    snippet: row.snippet, isRead: row.isRead, threadId: row.threadId,
+    accountEmail: row.accountEmail, priority: row.priority || 'MEDIUM',
+    priorityReason: row.priorityReason, priority_override: row.priorityOverride,
+    body: row.body, bodyHtml: row.bodyHtml,
+    isComplete: row.isComplete || false,
+    isMarketing: row.isMarketing || false,
   };
 }
 
@@ -33,27 +31,32 @@ export async function POST(req: NextRequest) {
     }
 
     const q = query.trim();
-    const supabase = await createSupabase();
 
     // Auth check
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-    if (authError || !user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-    // --- Supabase search (cached emails) ---
-    const { data: dbResults } = await supabase
-      .from('emails')
-      .select('*')
-      .eq('user_id', user.id)
-      .or(`from_address.ilike.%${q}%,subject.ilike.%${q}%,snippet.ilike.%${q}%`)
-      .order('date', { ascending: false })
+    // --- DB search (cached emails) ---
+    const db = getDb();
+    const pattern = `%${q}%`;
+    const dbResults = await db.select().from(emails)
+      .where(and(
+        eq(emails.userId, userId),
+        or(
+          ilike(emails.fromAddress, pattern),
+          ilike(emails.subject, pattern),
+          ilike(emails.snippet, pattern),
+        ),
+      ))
+      .orderBy(desc(emails.date))
       .limit(50);
 
-    const cachedEmails = (dbResults || []).map(mapDbEmail);
+    const cachedEmails = dbResults.map(mapDbEmail);
 
     // --- Gmail search fallback for results not in cache ---
     let gmailEmails: Record<string, unknown>[] = [];
     try {
-      const accessToken = await getValidGmailToken(supabase, user.id);
+      const accessToken = await getValidGmailToken(userId);
       const gmailQuery = encodeURIComponent(q);
       const gmailRes = await fetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=20&q=${gmailQuery}`,
@@ -90,7 +93,7 @@ export async function POST(req: NextRequest) {
           gmailEmails = details.filter((d): d is NonNullable<typeof d> => d !== null);
         }
       }
-    } catch (_e) {
+    } catch {
       // Gmail search is best-effort — cached results still returned
     }
 

@@ -1,28 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
 import Anthropic from '@anthropic-ai/sdk';
+import { auth } from '@clerk/nextjs/server';
+import { eq, sql } from 'drizzle-orm';
+import { getDb } from '../../../lib/db';
+import { emails, priorityRules, userPreferences } from '../../../lib/schema';
 import { getValidGmailToken } from '../../../lib/gmail-token';
+import { syncGoogleContacts } from '../../../lib/contacts-sync';
 
 // Allow up to 60s — onboarding fetches + Claude classification takes ~15-20s
 export const maxDuration = 60;
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
-
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll: () => cookieStore.getAll(),
-        setAll: (s: { name: string; value: string; options: Record<string, unknown> }[]) =>
-          s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)),
-      },
-    }
-  );
-}
 
 async function fetchEmailsForOnboarding(accessToken: string) {
   const params = new URLSearchParams({ maxResults: '50', q: 'in:inbox -in:trash -in:spam' });
@@ -35,10 +23,10 @@ async function fetchEmailsForOnboarding(accessToken: string) {
   const messages: { id: string; threadId: string }[] = listData.messages || [];
 
   const batchSize = 20;
-  const emails = [];
+  const results = [];
   for (let i = 0; i < messages.length; i += batchSize) {
     const batch = messages.slice(i, i + batchSize);
-    const results = await Promise.all(
+    const batchResults = await Promise.all(
       batch.map(async (msg) => {
         const res = await fetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
@@ -56,14 +44,14 @@ async function fetchEmailsForOnboarding(accessToken: string) {
         };
       })
     );
-    emails.push(...results.filter(Boolean));
+    results.push(...batchResults.filter(Boolean));
   }
-  return emails;
+  return results;
 }
 
-async function classifyEmails(emails: { from?: string; subject?: string; snippet?: string }[]) {
-  if (!emails.length) return [];
-  const emailList = emails
+async function classifyEmails(emailItems: { from?: string; subject?: string; snippet?: string }[]) {
+  if (!emailItems.length) return [];
+  const emailList = emailItems
     .map((e, i) => `${i + 1}. From: ${e.from} | Subject: ${e.subject} | Preview: ${e.snippet?.substring(0, 120)}`)
     .join('\n');
 
@@ -94,23 +82,34 @@ ${emailList}`,
     const priorities: { index: number; priority: string; reason: string }[] = JSON.parse(
       text.replace(/```json|```/g, '').trim()
     );
-    return emails.map((e, i) => {
+    return emailItems.map((e, i) => {
       const p = priorities.find((x) => x.index === i + 1);
       return { ...e, priority: p?.priority || 'MEDIUM', reason: p?.reason || '' };
     });
   } catch {
-    return emails.map((e) => ({ ...e, priority: 'MEDIUM', reason: '' }));
+    return emailItems.map((e) => ({ ...e, priority: 'MEDIUM', reason: '' }));
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const supabase = await createSupabase();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    const accessToken = await getValidGmailToken(supabase, user.id);
-    const emails = await fetchEmailsForOnboarding(accessToken);
-    const classified = await classifyEmails(emails.filter((e): e is NonNullable<typeof e> => e !== null));
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+    // Lightweight status check — used by the home page to redirect new users
+    // without triggering the full fetch + classify pass below.
+    if (new URL(req.url).searchParams.get('check')) {
+      const db = getDb();
+      const prefs = (await db.select({ onboardedAt: userPreferences.onboardedAt })
+        .from(userPreferences)
+        .where(eq(userPreferences.userId, userId))
+        .limit(1))[0];
+      return NextResponse.json({ onboarded: !!prefs?.onboardedAt });
+    }
+
+    const accessToken = await getValidGmailToken(userId);
+    const fetched = await fetchEmailsForOnboarding(accessToken);
+    const classified = await classifyEmails(fetched.filter((e): e is NonNullable<typeof e> => e !== null));
     return NextResponse.json({ emails: classified });
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 });
@@ -119,31 +118,47 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const supabase = await createSupabase();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    const { emails } = await req.json();
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const { emails: submitted } = await req.json();
 
-    const toUpsert = emails.map((e: {
+    const db = getDb();
+
+    const toUpsert = (submitted || []).map((e: {
       id: string; from: string; subject: string; date: string;
       snippet: string; isRead: boolean; threadId: string; priority: string; reason: string;
     }) => ({
-      id: e.id, user_id: user.id, provider: 'gmail',
-      from_address: e.from, subject: e.subject,
-      date: e.date ? new Date(e.date).toISOString() : null,
-      snippet: e.snippet, is_read: e.isRead, thread_id: e.threadId,
+      id: e.id, userId, provider: 'gmail',
+      fromAddress: e.from, subject: e.subject,
+      date: e.date ? new Date(e.date) : null,
+      snippet: e.snippet, isRead: e.isRead, threadId: e.threadId,
       priority: e.priority === 'MARKETING' ? 'LOW' : (e.priority || 'MEDIUM'),
-      priority_reason: e.reason,
-      is_marketing: e.priority === 'MARKETING',
-      fetched_at: new Date().toISOString(),
+      priorityReason: e.reason,
+      isMarketing: e.priority === 'MARKETING',
+      fetchedAt: new Date(),
     }));
 
     if (toUpsert.length > 0) {
-      await supabase.from('emails').upsert(toUpsert, { onConflict: 'id,user_id', ignoreDuplicates: false });
+      await db.insert(emails).values(toUpsert).onConflictDoUpdate({
+        target: [emails.id, emails.userId],
+        set: {
+          fromAddress: sql`excluded.from_address`,
+          subject: sql`excluded.subject`,
+          date: sql`excluded.date`,
+          snippet: sql`excluded.snippet`,
+          isRead: sql`excluded.is_read`,
+          threadId: sql`excluded.thread_id`,
+          priority: sql`excluded.priority`,
+          priorityReason: sql`excluded.priority_reason`,
+          isMarketing: sql`excluded.is_marketing`,
+          fetchedAt: sql`excluded.fetched_at`,
+          updatedAt: sql`now()`,
+        },
+      });
     }
 
     // Seed initial priority rules from HIGH emails
-    const highEmails = emails.filter((e: { priority: string }) => e.priority === 'HIGH');
+    const highEmails = (submitted || []).filter((e: { priority: string }) => e.priority === 'HIGH');
     const importantSenders: string[] = [];
     const importantDomains: string[] = [];
     const publicDomains = ['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com'];
@@ -163,17 +178,40 @@ export async function POST(req: NextRequest) {
     const uniqueDomains = [...new Set(importantDomains)].slice(0, 10);
 
     if (uniqueSenders.length > 0 || uniqueDomains.length > 0) {
-      await supabase.from('priority_rules').upsert(
-        { user_id: user.id, important_senders: uniqueSenders, important_domains: uniqueDomains,
-          important_keywords: [], unimportant_senders: [], updated_at: new Date().toISOString() },
-        { onConflict: 'user_id' }
-      );
+      await db.insert(priorityRules)
+        .values({
+          userId,
+          importantSenders: uniqueSenders,
+          importantDomains: uniqueDomains,
+          importantKeywords: [],
+          unimportantSenders: [],
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: priorityRules.userId,
+          set: {
+            importantSenders: uniqueSenders,
+            importantDomains: uniqueDomains,
+            updatedAt: new Date(),
+          },
+        });
     }
 
-    await supabase.from('user_preferences').upsert(
-      { user_id: user.id, onboarded_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-      { onConflict: 'user_id' }
-    );
+    await db.insert(userPreferences)
+      .values({ userId, onboardedAt: new Date(), updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: userPreferences.userId,
+        set: { onboardedAt: new Date(), updatedAt: new Date() },
+      });
+
+    // Sync Google Contacts for autocomplete (was previously done in the deleted
+    // /auth/confirm route). Best-effort: needs the contacts.readonly scope.
+    try {
+      const accessToken = await getValidGmailToken(userId);
+      await syncGoogleContacts(userId, accessToken);
+    } catch {
+      // Non-fatal — autocomplete falls back to inbox-mined addresses
+    }
 
     return NextResponse.json({ success: true });
   } catch (e) {

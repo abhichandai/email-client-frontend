@@ -1,30 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails } from '../../../../lib/schema';
 import { getValidGmailToken } from '../../../../lib/gmail-token';
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
-
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabase();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { emailId, isRead } = await request.json();
 
   // Update DB
-  await supabase.from('emails').update({ is_read: isRead }).eq('id', emailId).eq('user_id', user.id);
+  const db = getDb();
+  await db.update(emails).set({ isRead })
+    .where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
 
   // Update Gmail using server-side token
   try {
-    const accessToken = await getValidGmailToken(supabase, user.id);
+    const accessToken = await getValidGmailToken(userId);
     const gmailRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${emailId}/modify`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },

@@ -1,29 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
-
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s: { name: string; value: string; options: Record<string, unknown> }[]) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+import { auth } from '@clerk/nextjs/server';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails } from '../../../../lib/schema';
 
 export async function POST(req: NextRequest) {
   try {
-    const supabase = await createSupabase();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
     const { emailId, until } = await req.json();
     if (!emailId) return NextResponse.json({ error: 'Missing emailId' }, { status: 400 });
 
-    await supabase.from('emails')
-      .update({ snoozed_until: until || null })
-      .eq('id', emailId)
-      .eq('user_id', user.id);
+    const db = getDb();
+    await db.update(emails)
+      .set({ snoozedUntil: until ? new Date(until) : null })
+      .where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
 
     return NextResponse.json({ success: true });
   } catch (e) {

@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { createClient } from '../../lib/supabase';
+import { useUser } from '@clerk/nextjs';
 
 export interface Account {
   id: string;
@@ -23,42 +23,36 @@ const AccountContext = createContext<AccountContextType>({
 
 export function AccountProvider({ children }: { children: ReactNode }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const { user, isLoaded } = useUser();
 
   useEffect(() => {
-    const supabase = createClient();
+    if (!isLoaded) return;
 
-    async function initAccounts() {
-      // Get account identity from active Supabase session — no tokens needed client-side
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user?.email) {
-        const gmailAccount: Account = {
-          id: session.user.id,
-          provider: 'gmail',
-          email: session.user.email,
-        };
-        setAccounts([gmailAccount]);
-        localStorage.setItem('email-accounts', JSON.stringify([gmailAccount]));
-        return;
-      }
-
-      // Fall back to localStorage for returning users (identity only, no tokens)
-      const stored = localStorage.getItem('email-accounts');
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          // Strip any legacy tokens that may be stored from the old system
-          const clean = parsed.map((a: { id: string; provider: 'gmail' | 'outlook'; email: string }) => ({
-            id: a.id,
-            provider: a.provider,
-            email: a.email,
-          }));
-          setAccounts(clean);
-        } catch { /* ignore malformed storage */ }
-      }
+    // Get account identity from the Clerk session — no tokens client-side
+    const email = user?.primaryEmailAddress?.emailAddress || user?.emailAddresses?.[0]?.emailAddress;
+    if (user && email) {
+      const gmailAccount: Account = { id: user.id, provider: 'gmail', email };
+      setAccounts([gmailAccount]);
+      localStorage.setItem('email-accounts', JSON.stringify([gmailAccount]));
+      return;
     }
 
-    initAccounts();
-  }, []);
+    // Fall back to localStorage for returning users (identity only, no tokens)
+    const stored = localStorage.getItem('email-accounts');
+    if (stored) {
+      try {
+        const parsed = JSON.parse(stored);
+        const clean = parsed.map((a: { id: string; provider: 'gmail' | 'outlook'; email: string }) => ({
+          id: a.id,
+          provider: a.provider,
+          email: a.email,
+        }));
+        setAccounts(clean);
+      } catch {
+        /* ignore malformed storage */
+      }
+    }
+  }, [isLoaded, user]);
 
   const addAccount = (account: Account) => {
     setAccounts((prev) => {

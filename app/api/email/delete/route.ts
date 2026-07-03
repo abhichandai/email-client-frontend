@@ -1,27 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails } from '../../../../lib/schema';
 import { getValidGmailToken } from '../../../../lib/gmail-token';
-
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
 
 export async function POST(req: NextRequest) {
   try {
     const { emailId } = await req.json();
-    const supabase = await createSupabase();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
     // Trash in Gmail using server-side token
     try {
-      const accessToken = await getValidGmailToken(supabase, user.id);
+      const accessToken = await getValidGmailToken(userId);
       await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${emailId}/trash`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -30,8 +22,9 @@ export async function POST(req: NextRequest) {
       // If token fetch fails, still remove from local cache
     }
 
-    // Remove from Supabase cache
-    await supabase.from('emails').delete().eq('id', emailId).eq('user_id', user.id);
+    // Remove from cache
+    const db = getDb();
+    await db.delete(emails).where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
 
     return NextResponse.json({ success: true });
   } catch (e) {

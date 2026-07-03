@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAccounts, Account } from '../context/accounts';
 import { useTheme } from '../context/theme';
-import { createClient } from '../../lib/supabase';
+import { useClerk } from '@clerk/nextjs';
 
 interface SidebarProps {
   filter: string;
@@ -30,6 +30,7 @@ const NAV_FILTERS: { key: 'ALL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'MARKETING' | 'CAL
 export default function Sidebar({ filter, setFilter, onCompose, emailCounts, onForceRefresh, onShowShortcuts }: SidebarProps) {
   const { accounts, removeAccount } = useAccounts();
   const { preference, setPreference } = useTheme();
+  const { signOut } = useClerk();
   const router = useRouter();
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
@@ -199,8 +200,8 @@ export default function Sidebar({ filter, setFilter, onCompose, emailCounts, onF
               { icon: '⚙', title: 'Settings', action: () => router.push('/settings'), active: pathname === '/settings' },
               { icon: '?', title: 'Keyboard shortcuts', action: onShowShortcuts || (() => {}), active: false },
               { icon: '↩', title: 'Sign out', action: async () => {
-                const s = createClient(); await s.auth.signOut();
-                localStorage.removeItem('email-accounts'); window.location.href = '/login';
+                localStorage.removeItem('email-accounts');
+                await signOut({ redirectUrl: '/login' });
               }, active: false },
             ].map(({ icon, title, action, active }) => (
               <button key={icon} title={title} onClick={action}
@@ -217,8 +218,8 @@ export default function Sidebar({ filter, setFilter, onCompose, emailCounts, onF
         ) : (
           <>
             <button onClick={async () => {
-              const s = createClient(); await s.auth.signOut();
-              localStorage.removeItem('email-accounts'); window.location.href = '/login';
+              localStorage.removeItem('email-accounts');
+              await signOut({ redirectUrl: '/login' });
             }} style={{ fontSize: 12, color: 'var(--text-muted)' }}
               onMouseOver={e => (e.currentTarget.style.color = 'var(--text)')}
               onMouseOut={e => (e.currentTarget.style.color = 'var(--text-muted)')}

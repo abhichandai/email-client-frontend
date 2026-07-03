@@ -1,41 +1,58 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { getDb } from '../../../lib/db';
+import { emails } from '../../../lib/schema';
 import { getValidGmailToken } from '../../../lib/gmail-token';
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s: { name: string; value: string; options: Record<string, unknown> }[]) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+// Fetches up to 100 messages from Gmail in one sync
+export const maxDuration = 60;
 
 const CACHE_MINUTES = 1;
 
+type EmailRow = typeof emails.$inferSelect;
+
+function mapDbEmail(e: EmailRow) {
+  return {
+    id: e.id,
+    provider: e.provider,
+    from: e.fromAddress,
+    subject: e.subject,
+    date: e.date,
+    snippet: e.snippet,
+    isRead: e.isRead,
+    threadId: e.threadId,
+    priority: e.priority,
+    priorityReason: e.priorityReason,
+    priorityOverride: e.priorityOverride,
+    isComplete: e.isComplete,
+    isMarketing: e.isMarketing,
+    isSent: true,
+  };
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const supabase = await createSupabase();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const { userId } = await auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
+    const db = getDb();
     const body = await req.json().catch(() => ({}));
     const forceRefresh = body.forceRefresh === true;
 
     // --- Serve from cache if fresh ---
     if (!forceRefresh) {
-      const cutoff = new Date(Date.now() - CACHE_MINUTES * 60 * 1000).toISOString();
-      const { data: cached } = await supabase
-        .from('emails')
-        .select('*')
-        .eq('user_id', user.id)
-        .eq('is_sent', true)
-        .gte('fetched_at', cutoff)
-        .order('date', { ascending: false })
+      const cutoff = new Date(Date.now() - CACHE_MINUTES * 60 * 1000);
+      const cached = await db.select().from(emails)
+        .where(and(
+          eq(emails.userId, userId),
+          eq(emails.isSent, true),
+          gte(emails.fetchedAt, cutoff),
+        ))
+        .orderBy(desc(emails.date))
         .limit(100);
 
-      if (cached && cached.length > 0) {
+      if (cached.length > 0) {
         return NextResponse.json({ emails: cached.map(mapDbEmail), fromCache: true });
       }
     }
@@ -43,7 +60,7 @@ export async function POST(req: NextRequest) {
     // --- Fetch from Gmail ---
     let accessToken: string;
     try {
-      accessToken = await getValidGmailToken(supabase, user.id);
+      accessToken = await getValidGmailToken(userId);
     } catch {
       return NextResponse.json({ error: 'SESSION_EXPIRED' }, { status: 401 });
     }
@@ -65,9 +82,9 @@ export async function POST(req: NextRequest) {
     const messages = listData.messages || [];
     if (messages.length === 0) return NextResponse.json({ emails: [] });
 
-    const fetched_at = new Date().toISOString();
+    const fetchedAt = new Date();
 
-    const emails = (await Promise.all(messages.map(async (msg: { id: string; threadId: string }) => {
+    const sentEmails = (await Promise.all(messages.map(async (msg: { id: string; threadId: string }) => {
       const detailRes = await fetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -78,49 +95,61 @@ export async function POST(req: NextRequest) {
       const get = (name: string) => headers.find((h: { name: string; value: string }) => h.name === name)?.value || '';
       return {
         id: msg.id,
-        user_id: user.id,
+        userId,
         provider: 'gmail',
-        account_email: '',
-        from_address: get('From'),
+        accountEmail: '',
+        fromAddress: get('From'),
         subject: get('Subject'),
-        date: get('Date'),
+        date: get('Date') ? new Date(get('Date')) : null,
         snippet: detail.snippet || '',
-        is_read: true,
-        thread_id: detail.threadId,
+        isRead: true,
+        threadId: detail.threadId,
         priority: 'MEDIUM',
-        is_sent: true,
-        is_complete: false,
-        is_marketing: false,
-        fetched_at,
+        isSent: true,
+        isComplete: false,
+        isMarketing: false,
+        fetchedAt,
       };
-    }))).filter(Boolean);
+    }))).filter(Boolean) as (typeof emails.$inferInsert)[];
 
     // Upsert to DB
-    if (emails.length > 0) {
-      await supabase.from('emails').upsert(emails, { onConflict: 'id,user_id' });
+    if (sentEmails.length > 0) {
+      await db.insert(emails).values(sentEmails).onConflictDoUpdate({
+        target: [emails.id, emails.userId],
+        set: {
+          fromAddress: sql`excluded.from_address`,
+          subject: sql`excluded.subject`,
+          date: sql`excluded.date`,
+          snippet: sql`excluded.snippet`,
+          isRead: sql`excluded.is_read`,
+          threadId: sql`excluded.thread_id`,
+          isSent: sql`excluded.is_sent`,
+          fetchedAt: sql`excluded.fetched_at`,
+          updatedAt: sql`now()`,
+        },
+      });
     }
 
-    return NextResponse.json({ emails: emails.map(mapDbEmail), fromCache: false });
+    // Map the freshly fetched rows to the response shape
+    const responseEmails = sentEmails.map((e) => ({
+      id: e.id,
+      provider: e.provider,
+      from: e.fromAddress,
+      subject: e.subject,
+      date: e.date,
+      snippet: e.snippet,
+      isRead: e.isRead,
+      threadId: e.threadId,
+      priority: e.priority,
+      priorityReason: null,
+      priorityOverride: null,
+      isComplete: e.isComplete,
+      isMarketing: e.isMarketing,
+      isSent: true,
+    }));
+
+    return NextResponse.json({ emails: responseEmails, fromCache: false });
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 });
   }
-}
-
-function mapDbEmail(e: Record<string, unknown>) {
-  return {
-    id: e.id,
-    provider: e.provider,
-    from: e.from_address,
-    subject: e.subject,
-    date: e.date,
-    snippet: e.snippet,
-    isRead: e.is_read,
-    threadId: e.thread_id,
-    priority: e.priority,
-    priorityReason: e.priority_reason,
-    priorityOverride: e.priority_override,
-    isComplete: e.is_complete,
-    isMarketing: e.is_marketing,
-    isSent: true,
-  };
 }

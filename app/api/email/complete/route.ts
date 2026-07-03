@@ -1,28 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
-
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+import { auth } from '@clerk/nextjs/server';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails } from '../../../../lib/schema';
 
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabase();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { emailId, isComplete, threadId } = await request.json();
 
+  const db = getDb();
   if (threadId) {
     // Mark entire thread complete
-    await supabase.from('emails').update({ is_complete: isComplete }).eq('user_id', user.id).eq('thread_id', threadId);
+    await db.update(emails).set({ isComplete })
+      .where(and(eq(emails.userId, userId), eq(emails.threadId, threadId)));
   } else {
-    await supabase.from('emails').update({ is_complete: isComplete }).eq('id', emailId).eq('user_id', user.id);
+    await db.update(emails).set({ isComplete })
+      .where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
   }
 
   return NextResponse.json({ success: true });

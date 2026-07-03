@@ -1,16 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
 import { getValidGmailToken } from '../../../../lib/gmail-token';
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+// Sending with attachments can exceed the default serverless window
+export const maxDuration = 60;
 
 interface Attachment {
   name: string;
@@ -73,17 +66,16 @@ function makeRfc2822(to: string, from: string, subject: string, body: string, in
 }
 
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabase();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { to, subject, body, fromEmail, threadId, inReplyTo, attachments } = await request.json();
   if (!to || !body) return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
 
-  // Get token server-side
+  // Get token server-side from Clerk
   let accessToken: string;
   try {
-    accessToken = await getValidGmailToken(supabase, user.id);
+    accessToken = await getValidGmailToken(userId);
   } catch {
     return NextResponse.json({ error: 'Gmail token unavailable' }, { status: 401 });
   }

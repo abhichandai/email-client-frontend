@@ -1,92 +1,83 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, desc, eq, ilike } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails, priorityRules } from '../../../../lib/schema';
 
-// Map Supabase snake_case rows back to the camelCase shape the frontend expects
-function mapDbEmail(row: Record<string, unknown>) {
+type EmailRow = typeof emails.$inferSelect;
+
+// Map DB rows back to the camelCase shape the frontend expects
+function mapDbEmail(row: EmailRow) {
   return {
     id: row.id,
     provider: row.provider,
-    from: row.from_address,
+    from: row.fromAddress,
     subject: row.subject,
     date: row.date,
     snippet: row.snippet,
-    isRead: row.is_read,
-    threadId: row.thread_id,
-    accountEmail: row.account_email,
+    isRead: row.isRead,
+    threadId: row.threadId,
+    accountEmail: row.accountEmail,
     priority: row.priority,
-    reason: row.priority_reason,
-    priority_override: row.priority_override,
+    reason: row.priorityReason,
+    priority_override: row.priorityOverride,
   };
 }
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
-
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabase();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
+  const db = getDb();
   const { emailId, priority, senderEmail, addToRules } = await request.json();
 
   if (addToRules && senderEmail) {
     // 1. Update priority_rules
-    const { data: existing } = await supabase
-      .from('priority_rules')
-      .select('*')
-      .eq('user_id', user.id)
-      .single();
+    const existing = (await db.select().from(priorityRules)
+      .where(eq(priorityRules.userId, userId)).limit(1))[0];
 
-    const rules = existing || { important_senders: [], unimportant_senders: [], important_domains: [], important_keywords: [] };
+    let importantSenders = existing?.importantSenders || [];
+    let unimportantSenders = existing?.unimportantSenders || [];
+    const importantDomains = existing?.importantDomains || [];
+    const importantKeywords = existing?.importantKeywords || [];
 
     if (priority === 'HIGH') {
-      rules.important_senders = [...new Set([...(rules.important_senders || []), senderEmail])];
-      rules.unimportant_senders = (rules.unimportant_senders || []).filter((s: string) => s !== senderEmail);
+      importantSenders = [...new Set([...importantSenders, senderEmail])];
+      unimportantSenders = unimportantSenders.filter((s: string) => s !== senderEmail);
     } else if (priority === 'LOW') {
-      rules.unimportant_senders = [...new Set([...(rules.unimportant_senders || []), senderEmail])];
-      rules.important_senders = (rules.important_senders || []).filter((s: string) => s !== senderEmail);
+      unimportantSenders = [...new Set([...unimportantSenders, senderEmail])];
+      importantSenders = importantSenders.filter((s: string) => s !== senderEmail);
     } else if (priority === 'MEDIUM') {
       // Remove from both lists — let AI decide (but set MEDIUM for now)
-      rules.important_senders = (rules.important_senders || []).filter((s: string) => s !== senderEmail);
-      rules.unimportant_senders = (rules.unimportant_senders || []).filter((s: string) => s !== senderEmail);
+      importantSenders = importantSenders.filter((s: string) => s !== senderEmail);
+      unimportantSenders = unimportantSenders.filter((s: string) => s !== senderEmail);
     }
 
-    await supabase.from('priority_rules').upsert(
-      { user_id: user.id, ...rules, updated_at: new Date().toISOString() },
-      { onConflict: 'user_id' }
-    );
+    await db.insert(priorityRules)
+      .values({ userId, importantSenders, importantDomains, importantKeywords, unimportantSenders, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: priorityRules.userId,
+        set: { importantSenders, importantDomains, importantKeywords, unimportantSenders, updatedAt: new Date() },
+      });
 
     // 2. Bulk-update ALL emails from this sender in DB — no Gmail sync needed
     // Match on from_address containing the sender email
-    await supabase
-      .from('emails')
-      .update({ priority, priority_override: priority })
-      .eq('user_id', user.id)
-      .ilike('from_address', `%${senderEmail}%`);
+    await db.update(emails)
+      .set({ priority, priorityOverride: priority })
+      .where(and(eq(emails.userId, userId), ilike(emails.fromAddress, `%${senderEmail}%`)));
 
     // 3. Return all updated emails so the UI can refresh from DB
-    const { data: updatedEmails } = await supabase
-      .from('emails')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('date', { ascending: false });
+    const updatedEmails = await db.select().from(emails)
+      .where(eq(emails.userId, userId))
+      .orderBy(desc(emails.date));
 
-    return NextResponse.json({ success: true, updatedEmails: (updatedEmails || []).map(mapDbEmail) });
+    return NextResponse.json({ success: true, updatedEmails: updatedEmails.map(mapDbEmail) });
 
   } else {
     // Single email override only
-    await supabase
-      .from('emails')
-      .update({ priority, priority_override: priority })
-      .eq('id', emailId)
-      .eq('user_id', user.id);
+    await db.update(emails)
+      .set({ priority, priorityOverride: priority })
+      .where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
 
     return NextResponse.json({ success: true, updatedEmails: null });
   }

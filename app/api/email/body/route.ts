@@ -1,16 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { auth } from '@clerk/nextjs/server';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../../../../lib/db';
+import { emails } from '../../../../lib/schema';
 import { getValidGmailToken } from '../../../../lib/gmail-token';
 
-async function createSupabase() {
-  const cookieStore = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: (s) => s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } }
-  );
-}
+// Full-message fetch from Gmail can be slow for large emails
+export const maxDuration = 60;
 
 // Recursively extract plain text and HTML from Gmail payload parts
 function extractBody(payload: Record<string, unknown>): { plain: string; html: string } {
@@ -43,29 +39,27 @@ function extractBody(payload: Record<string, unknown>): { plain: string; html: s
 }
 
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabase();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const { emailId } = await request.json();
   if (!emailId) return NextResponse.json({ error: 'Missing emailId' }, { status: 400 });
 
   // 1. Check if body is already cached in DB
-  const { data: cached } = await supabase
-    .from('emails')
-    .select('body, body_html')
-    .eq('id', emailId)
-    .eq('user_id', user.id)
-    .single();
+  const db = getDb();
+  const cached = (await db.select({ body: emails.body, bodyHtml: emails.bodyHtml })
+    .from(emails)
+    .where(and(eq(emails.id, emailId), eq(emails.userId, userId)))
+    .limit(1))[0];
 
   if (cached?.body) {
-    return NextResponse.json({ body: cached.body, bodyHtml: cached.body_html || '' });
+    return NextResponse.json({ body: cached.body, bodyHtml: cached.bodyHtml || '' });
   }
 
   // 2. Get token server-side and fetch from Gmail
   let accessToken: string;
   try {
-    accessToken = await getValidGmailToken(supabase, user.id);
+    accessToken = await getValidGmailToken(userId);
   } catch {
     return NextResponse.json({ error: 'Gmail token unavailable' }, { status: 401 });
   }
@@ -85,11 +79,9 @@ export async function POST(request: NextRequest) {
 
   // 3. Cache in DB
   if (body) {
-    await supabase
-      .from('emails')
-      .update({ body: plain || null, body_html: html || null })
-      .eq('id', emailId)
-      .eq('user_id', user.id);
+    await db.update(emails)
+      .set({ body: plain || null, bodyHtml: html || null })
+      .where(and(eq(emails.id, emailId), eq(emails.userId, userId)));
   }
 
   return NextResponse.json({ body: plain || '', bodyHtml: html || '' });
